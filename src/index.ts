@@ -50,6 +50,7 @@ export default {
       return json(
         { error: "Too many requests", retryAfter: rateLimit.retryAfter },
         request,
+        corsMode(request),
         {
           "cache-control": "no-store",
           "retry-after": String(rateLimit.retryAfter),
@@ -62,8 +63,8 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/api/locale") {
-      return json(resolveLocale(request, url.searchParams.get("path") || undefined), request, {
-        "cache-control": "private, max-age=300",
+      return json(resolveLocale(request, url.searchParams.get("path") || undefined), request, "public", {
+        "cache-control": "public, max-age=300",
       });
     }
 
@@ -72,12 +73,12 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ name: "nomcci-locale-worker", status: "ok" }, request, {
+      return json({ name: "nomcci-locale-worker", status: "ok" }, request, "public", {
         "cache-control": "no-store",
       });
     }
 
-    return json({ error: "Not found" }, request, {}, 404);
+    return json({ error: "Not found" }, request, corsMode(request), {}, 404);
   },
 };
 
@@ -119,15 +120,15 @@ async function saveLocale(request: Request): Promise<Response> {
   try {
     body = (await request.json()) as { language?: string };
   } catch {
-    return json({ error: "Invalid JSON body" }, request, {}, 400);
+    return json({ error: "Invalid JSON body" }, request, "private", {}, 400);
   }
 
   const language = normalizeLanguage(body.language);
-  if (!language) return json({ error: "Unsupported language" }, request, {}, 400);
+  if (!language) return json({ error: "Unsupported language" }, request, "private", {}, 400);
 
-  return json(buildLocale(language, "manual", request), request, {
+  return json(buildLocale(language, "manual", request), request, "private", {
     "cache-control": "no-store",
-    "set-cookie": `${COOKIE_NAME}=${language}; Domain=.nomcci.top; Path=/; Max-Age=${COOKIE_MAX_AGE_SECONDS}; SameSite=Lax; Secure`,
+    "set-cookie": `${COOKIE_NAME}=${language}; Domain=.nomcci.com; Path=/; Max-Age=${COOKIE_MAX_AGE_SECONDS}; SameSite=Lax; Secure`,
   });
 }
 
@@ -186,22 +187,23 @@ function normalizeLanguage(language: string | undefined | null): Language | null
   return language === "en" || language === "es" ? language : null;
 }
 
-function json(body: unknown, request: Request, headers: HeadersInit = {}, status = 200): Response {
+function json(body: unknown, request: Request, mode: "public" | "private", headers: HeadersInit = {}, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      ...corsHeaders(request),
+      ...corsHeaders(request, mode),
       ...headers,
     },
   });
 }
 
 function corsResponse(request: Request): Response {
+  const mode = corsMode(request);
   return new Response(null, {
     status: 204,
     headers: {
-      ...corsHeaders(request),
+      ...corsHeaders(request, mode),
       "access-control-allow-methods": "GET, POST, OPTIONS",
       "access-control-allow-headers": "content-type, accept",
       "access-control-max-age": "86400",
@@ -209,9 +211,21 @@ function corsResponse(request: Request): Response {
   });
 }
 
-function corsHeaders(request: Request): HeadersInit {
+function corsMode(request: Request): "public" | "private" {
+  const url = new URL(request.url);
+  return request.method === "POST" && url.pathname === "/api/locale" ? "private" : "public";
+}
+
+function corsHeaders(request: Request, mode: "public" | "private"): HeadersInit {
+  if (mode === "public") {
+    return {
+      "access-control-allow-origin": "*",
+      vary: "cf-ipcountry, accept-language",
+    };
+  }
+
   const origin = request.headers.get("origin") || "";
-  const allowedOrigin = /^https:\/\/([a-z0-9-]+\.)*nomcci\.top$/i.test(origin) ? origin : "https://status.nomcci.top";
+  const allowedOrigin = /^https:\/\/([a-z0-9-]+\.)*nomcci\.(com|top)$/i.test(origin) ? origin : "https://status.nomcci.top";
   return {
     "access-control-allow-origin": allowedOrigin,
     "access-control-allow-credentials": "true",
