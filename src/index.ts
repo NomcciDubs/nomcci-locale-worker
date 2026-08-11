@@ -1,0 +1,220 @@
+type Language = "en" | "es";
+
+interface LocalePayload {
+  language: Language;
+  locale: "en-US" | "es-ES";
+  country: string | null;
+  region: string | null;
+  source: "path" | "cookie" | "country" | "accept-language" | "default" | "manual";
+  supportedLanguages: Language[];
+}
+
+const COOKIE_NAME = "nomcci_lang";
+const COOKIE_MAX_AGE_SECONDS = 31_536_000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 120;
+const SUPPORTED_LANGUAGES: Language[] = ["en", "es"];
+const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+const SPANISH_COUNTRIES = new Set([
+  "AR",
+  "BO",
+  "CL",
+  "CO",
+  "CR",
+  "CU",
+  "DO",
+  "EC",
+  "ES",
+  "GQ",
+  "GT",
+  "HN",
+  "MX",
+  "NI",
+  "PA",
+  "PE",
+  "PR",
+  "PY",
+  "SV",
+  "UY",
+  "VE",
+]);
+
+export default {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method === "OPTIONS") return corsResponse(request);
+
+    const rateLimit = checkRateLimit(request);
+    if (!rateLimit.allowed) {
+      return json(
+        { error: "Too many requests", retryAfter: rateLimit.retryAfter },
+        request,
+        {
+          "cache-control": "no-store",
+          "retry-after": String(rateLimit.retryAfter),
+          "x-ratelimit-limit": String(RATE_LIMIT_MAX_REQUESTS),
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(Math.ceil(rateLimit.resetAt / 1000)),
+        },
+        429,
+      );
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/locale") {
+      return json(resolveLocale(request, url.searchParams.get("path") || undefined), request, {
+        "cache-control": "private, max-age=300",
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/locale") {
+      return saveLocale(request);
+    }
+
+    if (request.method === "GET" && url.pathname === "/health") {
+      return json({ name: "nomcci-locale-worker", status: "ok" }, request, {
+        "cache-control": "no-store",
+      });
+    }
+
+    return json({ error: "Not found" }, request, {}, 404);
+  },
+};
+
+function checkRateLimit(request: Request): { allowed: true } | { allowed: false; retryAfter: number; resetAt: number } {
+  const now = Date.now();
+  const key = getClientKey(request);
+  const bucket = rateLimitBuckets.get(key);
+
+  if (!bucket || bucket.resetAt <= now) {
+    rateLimitBuckets.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    cleanupRateLimitBuckets(now);
+    return { allowed: true };
+  }
+
+  bucket.count += 1;
+  if (bucket.count <= RATE_LIMIT_MAX_REQUESTS) return { allowed: true };
+
+  return {
+    allowed: false,
+    retryAfter: Math.ceil((bucket.resetAt - now) / 1000),
+    resetAt: bucket.resetAt,
+  };
+}
+
+function getClientKey(request: Request): string {
+  return request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+}
+
+function cleanupRateLimitBuckets(now: number): void {
+  if (rateLimitBuckets.size < 5_000) return;
+
+  for (const [key, bucket] of rateLimitBuckets) {
+    if (bucket.resetAt <= now) rateLimitBuckets.delete(key);
+  }
+}
+
+async function saveLocale(request: Request): Promise<Response> {
+  let body: { language?: string } = {};
+  try {
+    body = (await request.json()) as { language?: string };
+  } catch {
+    return json({ error: "Invalid JSON body" }, request, {}, 400);
+  }
+
+  const language = normalizeLanguage(body.language);
+  if (!language) return json({ error: "Unsupported language" }, request, {}, 400);
+
+  return json(buildLocale(language, "manual", request), request, {
+    "cache-control": "no-store",
+    "set-cookie": `${COOKIE_NAME}=${language}; Domain=.nomcci.top; Path=/; Max-Age=${COOKIE_MAX_AGE_SECONDS}; SameSite=Lax; Secure`,
+  });
+}
+
+function resolveLocale(request: Request, path?: string): LocalePayload {
+  const pathLanguage = getLanguageFromPath(path || new URL(request.url).pathname);
+  if (pathLanguage) return buildLocale(pathLanguage, "path", request);
+
+  const cookieLanguage = getCookieLanguage(request.headers.get("cookie") || "");
+  if (cookieLanguage) return buildLocale(cookieLanguage, "cookie", request);
+
+  const country = getCountry(request);
+  if (country && SPANISH_COUNTRIES.has(country)) return buildLocale("es", "country", request);
+
+  const acceptedLanguage = getAcceptedLanguage(request.headers.get("accept-language") || "");
+  if (acceptedLanguage) return buildLocale(acceptedLanguage, "accept-language", request);
+
+  return buildLocale("en", "default", request);
+}
+
+function buildLocale(language: Language, source: LocalePayload["source"], request: Request): LocalePayload {
+  const country = getCountry(request);
+  return {
+    language,
+    locale: language === "es" ? "es-ES" : "en-US",
+    country,
+    region: country,
+    source,
+    supportedLanguages: SUPPORTED_LANGUAGES,
+  };
+}
+
+function getLanguageFromPath(pathname: string): Language | null {
+  const segment = pathname.split("/").filter(Boolean)[0];
+  return normalizeLanguage(segment);
+}
+
+function getCookieLanguage(cookieHeader: string): Language | null {
+  const match = cookieHeader.match(/(?:^|;\s*)nomcci_lang=(en|es)(?:;|$)/);
+  return normalizeLanguage(match?.[1]);
+}
+
+function getAcceptedLanguage(header: string): Language | null {
+  return header
+    .split(",")
+    .map((entry) => entry.trim().slice(0, 2).toLowerCase())
+    .map(normalizeLanguage)
+    .find(Boolean) || null;
+}
+
+function getCountry(request: Request): string | null {
+  const country = request.cf?.country;
+  return typeof country === "string" ? country.toUpperCase() : null;
+}
+
+function normalizeLanguage(language: string | undefined | null): Language | null {
+  return language === "en" || language === "es" ? language : null;
+}
+
+function json(body: unknown, request: Request, headers: HeadersInit = {}, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...corsHeaders(request),
+      ...headers,
+    },
+  });
+}
+
+function corsResponse(request: Request): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      ...corsHeaders(request),
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "content-type, accept",
+      "access-control-max-age": "86400",
+    },
+  });
+}
+
+function corsHeaders(request: Request): HeadersInit {
+  const origin = request.headers.get("origin") || "";
+  const allowedOrigin = /^https:\/\/([a-z0-9-]+\.)*nomcci\.top$/i.test(origin) ? origin : "https://status.nomcci.top";
+  return {
+    "access-control-allow-origin": allowedOrigin,
+    "access-control-allow-credentials": "true",
+    vary: "origin, cookie, cf-ipcountry, accept-language",
+  };
+}
