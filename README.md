@@ -41,7 +41,9 @@ Detection priority:
 4. `Accept-Language`
 5. English default
 
-This endpoint is public and uses permissive CORS so other apps can read locale metadata without credentials.
+This endpoint is public. Nomcci origins can call it with credentials so the shared `nomcci_lang` cookie is honored; non-Nomcci origins can still call it without credentials.
+
+Responses are not publicly cached because language can depend on cookie, country, and `Accept-Language` values.
 
 ### `POST /api/locale`
 
@@ -81,6 +83,8 @@ Nomcci public pages should:
 - Call `GET /api/locale` for initial detection.
 - Use `POST /api/locale` when the user changes language so `nomcci_lang` is shared across Nomcci services.
 - Keep a small local fallback when running outside `.nomcci.com`.
+
+Country detection uses Cloudflare country metadata with a small ISO country-to-language map for supported languages. Because the service currently supports only English and Spanish, the map explicitly routes Spanish-speaking countries such as `CO`, `MX`, `ES`, `AR`, and others to Spanish, then falls back to `Accept-Language` and English.
 
 ## Development
 

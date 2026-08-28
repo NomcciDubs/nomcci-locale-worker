@@ -15,29 +15,29 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 120;
 const SUPPORTED_LANGUAGES: Language[] = ["en", "es"];
 const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
-const SPANISH_COUNTRIES = new Set([
-  "AR",
-  "BO",
-  "CL",
-  "CO",
-  "CR",
-  "CU",
-  "DO",
-  "EC",
-  "ES",
-  "GQ",
-  "GT",
-  "HN",
-  "MX",
-  "NI",
-  "PA",
-  "PE",
-  "PR",
-  "PY",
-  "SV",
-  "UY",
-  "VE",
-]);
+const COUNTRY_LANGUAGE: Record<string, Language> = {
+  AR: "es",
+  BO: "es",
+  CL: "es",
+  CO: "es",
+  CR: "es",
+  CU: "es",
+  DO: "es",
+  EC: "es",
+  ES: "es",
+  GQ: "es",
+  GT: "es",
+  HN: "es",
+  MX: "es",
+  NI: "es",
+  PA: "es",
+  PE: "es",
+  PR: "es",
+  PY: "es",
+  SV: "es",
+  UY: "es",
+  VE: "es",
+};
 
 export default {
   async fetch(request: Request): Promise<Response> {
@@ -64,7 +64,7 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/api/locale") {
       return json(resolveLocale(request, url.searchParams.get("path") || undefined), request, "public", {
-        "cache-control": "public, max-age=300",
+        "cache-control": "no-store",
       });
     }
 
@@ -140,7 +140,8 @@ function resolveLocale(request: Request, path?: string): LocalePayload {
   if (cookieLanguage) return buildLocale(cookieLanguage, "cookie", request);
 
   const country = getCountry(request);
-  if (country && SPANISH_COUNTRIES.has(country)) return buildLocale("es", "country", request);
+  const countryLanguage = country ? COUNTRY_LANGUAGE[country] : null;
+  if (countryLanguage) return buildLocale(countryLanguage, "country", request);
 
   const acceptedLanguage = getAcceptedLanguage(request.headers.get("accept-language") || "");
   if (acceptedLanguage) return buildLocale(acceptedLanguage, "accept-language", request);
@@ -179,8 +180,8 @@ function getAcceptedLanguage(header: string): Language | null {
 }
 
 function getCountry(request: Request): string | null {
-  const country = request.cf?.country;
-  return typeof country === "string" ? country.toUpperCase() : null;
+  const country = request.cf?.country || request.headers.get("cf-ipcountry");
+  return typeof country === "string" && /^[A-Za-z]{2}$/.test(country) ? country.toUpperCase() : null;
 }
 
 function normalizeLanguage(language: string | undefined | null): Language | null {
@@ -218,9 +219,18 @@ function corsMode(request: Request): "public" | "private" {
 
 function corsHeaders(request: Request, mode: "public" | "private"): HeadersInit {
   if (mode === "public") {
+    const origin = request.headers.get("origin") || "";
+    if (/^https:\/\/([a-z0-9-]+\.)*nomcci\.(com|top)$/i.test(origin)) {
+      return {
+        "access-control-allow-origin": origin,
+        "access-control-allow-credentials": "true",
+        vary: "origin, cookie, cf-ipcountry, accept-language",
+      };
+    }
+
     return {
       "access-control-allow-origin": "*",
-      vary: "cf-ipcountry, accept-language",
+      vary: "origin, cf-ipcountry, accept-language",
     };
   }
 
