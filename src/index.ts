@@ -69,6 +69,9 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/api/locale") {
+      if (!isPrivateRequestAllowed(request)) {
+        return json({ error: "Origin not allowed" }, request, "private", { "cache-control": "no-store" }, 403);
+      }
       return saveLocale(request);
     }
 
@@ -151,11 +154,12 @@ function resolveLocale(request: Request, path?: string): LocalePayload {
 
 function buildLocale(language: Language, source: LocalePayload["source"], request: Request): LocalePayload {
   const country = getCountry(request);
+  const region = request.cf?.region;
   return {
     language,
     locale: language === "es" ? "es-ES" : "en-US",
     country,
-    region: country,
+    region: typeof region === "string" && region ? region : null,
     source,
     supportedLanguages: SUPPORTED_LANGUAGES,
   };
@@ -172,11 +176,22 @@ function getCookieLanguage(cookieHeader: string): Language | null {
 }
 
 function getAcceptedLanguage(header: string): Language | null {
-  return header
+  const accepted = header
     .split(",")
-    .map((entry) => entry.trim().slice(0, 2).toLowerCase())
-    .map(normalizeLanguage)
-    .find(Boolean) || null;
+    .map((entry, index) => {
+      const [tag, ...parameters] = entry.trim().toLowerCase().split(";");
+      const qualityParameter = parameters.find((parameter) => parameter.trim().startsWith("q="));
+      const quality = qualityParameter ? Number(qualityParameter.trim().slice(2)) : 1;
+      return {
+        language: normalizeLanguage(tag.split("-")[0]),
+        quality: Number.isFinite(quality) ? quality : 0,
+        index,
+      };
+    })
+    .filter((entry) => entry.language && entry.quality > 0)
+    .sort((a, b) => b.quality - a.quality || a.index - b.index);
+
+  return accepted[0]?.language || null;
 }
 
 function getCountry(request: Request): string | null {
@@ -201,6 +216,9 @@ function json(body: unknown, request: Request, mode: "public" | "private", heade
 
 function corsResponse(request: Request): Response {
   const mode = corsMode(request);
+  if (mode === "private" && !isPrivateRequestAllowed(request)) {
+    return new Response(null, { status: 403 });
+  }
   return new Response(null, {
     status: 204,
     headers: {
@@ -214,7 +232,13 @@ function corsResponse(request: Request): Response {
 
 function corsMode(request: Request): "public" | "private" {
   const url = new URL(request.url);
-  return request.method === "POST" && url.pathname === "/api/locale" ? "private" : "public";
+  const method = request.method === "OPTIONS" ? request.headers.get("access-control-request-method") : request.method;
+  return method === "POST" && url.pathname === "/api/locale" ? "private" : "public";
+}
+
+function isPrivateRequestAllowed(request: Request): boolean {
+  const origin = request.headers.get("origin");
+  return !origin || /^https:\/\/([a-z0-9-]+\.)*nomcci\.(com|top)$/i.test(origin);
 }
 
 function corsHeaders(request: Request, mode: "public" | "private"): HeadersInit {
@@ -235,9 +259,9 @@ function corsHeaders(request: Request, mode: "public" | "private"): HeadersInit 
   }
 
   const origin = request.headers.get("origin") || "";
-  const allowedOrigin = /^https:\/\/([a-z0-9-]+\.)*nomcci\.(com|top)$/i.test(origin) ? origin : "https://status.nomcci.top";
+  if (!isPrivateRequestAllowed(request) || !origin) return {};
   return {
-    "access-control-allow-origin": allowedOrigin,
+    "access-control-allow-origin": origin,
     "access-control-allow-credentials": "true",
     vary: "origin, cookie, cf-ipcountry, accept-language",
   };
